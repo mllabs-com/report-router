@@ -1,0 +1,54 @@
+:root {
+  color-scheme: light dark;
+  --ink: #17233b;
+  --paper: #f2efe8;
+  --surface: #e6e2da;
+  --focus: #d5e4f5;
+  --muted: #505969;
+  --action: #7cd96b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #edeef1;
+    --paper: #091225;
+    --surface: #202c43;
+    --focus: #394958;
+    --muted: #c6c8cf;
+  }
+}
+
+body {
+  width: 318px; margin: 0; background: var(--paper); color: var(--ink);
+  font: 14px/1.45 system-ui, sans-serif;
+}
+main { padding: 18px; }
+h1 { margin: 0 0 16px; font-size: 19px; }
+p { margin: 7px 0; }
+.muted { color: var(--muted); font-size: 13px; }
+form, details { display: grid; gap: 6px; }
+details { margin-top: 14px; }
+summary { cursor: pointer; font-weight: 650; }
+label { display: block; margin: 6px 0 0; font-weight: 620; }
+input, button, summary { border: 0; border-radius: 7px; color: inherit; font: inherit; }
+input {
+  box-sizing: border-box; width: 100%; padding: 7px;
+  background: var(--surface); border: 1px solid var(--muted);
+}
+button { padding: 7px 10px; background: var(--surface); font-weight: 620; cursor: pointer; }
+button, summary { min-height: 34px; }
+.actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.primary { background: var(--action); color: #17233b; }
+input:focus-visible, button:focus-visible, summary:focus-visible {
+  background: var(--focus); color: var(--ink);
+  outline: 2px solid var(--ink); outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  input:focus-visible, button:focus-visible, summary:focus-visible { outline-color: Highlight; }
+}
+button:hover { background: var(--focus); color: var(--ink); }
+button:disabled { opacity: 0.68; cursor: auto; }
+#status:empty { display: none; }
+.marker body { display: grid; place-items: center; width: auto; min-height: 100vh; }
+.marker main { box-sizing: border-box; min-width: 0; max-width: 100%; text-align: center; }
+.marker h1 { margin-bottom: 0; font-size: clamp(25px, 5vw, 54px); overflow-wrap: anywhere; }

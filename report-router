@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+"""Install or use the ML LABS Report Router Linux companion."""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import socket
+import stat
+import struct
+import sys
+import threading
+import time
+from urllib.parse import unquote, urlsplit
+
+
+HOST = "com.mllabs.report_router_public"
+VERSION = 2
+# The installer stamps this value into the exact executable file it registers.
+RUN_REVISION = None
+LIMIT = 8192
+TARGET_LIMIT = 4096
+ID = re.compile(r"[a-p]{32}\Z")
+PROFILE = re.compile(r"[0-9a-f]{32}\Z")
+TAG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\Z")
+UNSAFE = re.compile(r"[\s\x00-\x1f\x7f\\]")
+FRAME = struct.Struct("=I")
+LOCK_MARKER = b"mllabs-report-router-v1:"
+UID = os.getuid()
+SCRIPT = Path(__file__).absolute()
+STATE = SCRIPT.parent / ".mllabs-report-router.json"
+
+
+class Invalid(ValueError):
+    pass
+
+
+def reject(reason):
+    return {"result": "rejected", "reason": reason}
+
+
+def unknown():
+    return {"result": "unknown", "reason": "check-the-window-before-retrying"}
+
+
+def json_bytes(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def object_fields(pairs):
+    obj = dict(pairs)
+    if len(pairs) != len(obj):
+        raise Invalid("duplicate-field")
+    return obj
+
+
+def decode(data):
+    if not data or len(data) > LIMIT:
+        raise Invalid("invalid-size")
+    obj = json.loads(data.decode("utf-8"), object_pairs_hook=object_fields)
+    if type(obj) is not dict:
+        raise Invalid("invalid-message")
+    return obj
+
+
+def read_line(client, deadline):
+    data = bytearray()
+    while len(data) <= LIMIT:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("ipc-read-expired")
+        client.settimeout(remaining)
+        chunk = client.recv(min(4096, LIMIT + 1 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+        if b"\n" in chunk:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("ipc-read-expired")
+            if data.count(b"\n") == 1 and data.endswith(b"\n"):
+                return decode(bytes(data[:-1]))
+            break
+    raise Invalid("incomplete-message")
+
+
+def read_frame(stream):
+    header = stream.read(FRAME.size)
+    if not header:
+        return None
+    if len(header) != FRAME.size:
+        raise Invalid("invalid-frame")
+    size = FRAME.unpack(header)[0]
+    if not 0 < size <= LIMIT:
+        raise Invalid("invalid-size")
+    data = stream.read(size)
+    if len(data) != size:
+        raise Invalid("invalid-frame")
+    return decode(data)
+
+
+def send_frame(message, output, deadline=None):
+    data = json_bytes(message)
+    if len(data) > LIMIT:
+        raise Invalid("invalid-size")
+    frame = memoryview(FRAME.pack(len(data)) + data)
+    stop = time.monotonic() + 1.5 if deadline is None else deadline
+    while frame:
+        remaining = stop - time.monotonic()
+        if remaining <= 0 or not select.select([], [output], [], remaining)[1]:
+            raise TimeoutError("native-frame-write-expired")
+        try:
+            frame = frame[os.write(output, frame):]
+        except BlockingIOError:
+            continue
+
+
+def owned(path, check, mode=None):
+    info = path.lstat()
+    return info.st_uid == UID and check(info.st_mode) and (mode is None or stat.S_IMODE(info.st_mode) == mode)
+
+
+def state(settings=STATE):
+    if not owned(settings, stat.S_ISREG, 0o600):
+        raise Invalid("companion-not-installed")
+    with settings.open("rb") as stream:
+        return decode(stream.read(LIMIT + 1))
+
+
+def staging_path(path):
+    lock = lock_path(path.parent, registration=path.name == HOST + ".json")
+    if not owned(lock, stat.S_ISREG, 0o600):
+        raise Invalid("installation-lock-not-owned")
+    with lock.open("rb") as stream:
+        contents = stream.read(len(LOCK_MARKER) + 33)
+    namespace = contents.removeprefix(LOCK_MARKER)
+    if not contents.startswith(LOCK_MARKER) or not re.fullmatch(rb"[0-9a-f]{32}", namespace):
+        raise Invalid("unrecognized-companion-installation-lock")
+    return path.with_name(f".{path.name.lstrip('.')}.mllabs-{namespace.decode()}.staging")
+
+
+def clear_staging(path):
+    staged = staging_path(path)
+    if os.path.lexists(staged):
+        info = staged.lstat()
+        allowed = (0o600, 0o700) if path.name == "report-router" else (0o600,)
+        if (info.st_uid != UID or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) not in allowed):
+            raise Invalid("unsafe-companion-staging-file")
+        remove(staged)
+
+
+def atomic(path, data, mode):
+    clear_staging(path)
+    staged = staging_path(path)
+    fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        os.replace(staged, path)
+        sync_directory(path.parent)
+    finally:
+        clear_staging(path)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def remove(path):
+    path.unlink()
+    sync_directory(path.parent)
+
+
+def safe_directory(path):
+    if not path.is_absolute() or ".." in path.parts:
+        raise Invalid("installation-directories-must-use-an-absolute-path-without-parent-traversal")
+    for directory in reversed((path, *path.parents)):
+        if not os.path.lexists(directory):
+            directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        mode = info.st_mode
+        trusted_sticky = info.st_uid == 0 and bool(mode & stat.S_ISVTX)
+        if not stat.S_ISDIR(mode) or info.st_uid not in (0, UID) or (mode & 0o022 and not trusted_sticky):
+            raise Invalid(f"installation-directories-must-be-protected: {directory}")
+    if path.stat().st_uid != UID:
+        raise Invalid("installation-directory-must-belong-to-you")
+
+
+def lock_path(directory, registration):
+    lock_name = ".mllabs-report-router-registration.lock" if registration else ".mllabs-report-router.lock"
+    return directory / lock_name
+
+
+@contextmanager
+def installation_lock(directory, registration=False):
+    safe_directory(directory)
+    path = lock_path(directory, registration)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "rb"):
+        info = os.fstat(fd)
+        if info.st_uid != UID or not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
+            raise Invalid("installation-lock-not-owned")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if os.fstat(fd).st_size == 0:
+            namespace = LOCK_MARKER + secrets.token_hex(16).encode()
+            if os.write(fd, namespace) != len(namespace):
+                raise Invalid("could-not-write-companion-installation-lock")
+            os.fsync(fd)
+            sync_directory(directory)
+        yield
+
+
+def manifest_for(target, origin):
+    return {"name": HOST, "description": "ML LABS: Report Router",
+            "path": str(target), "type": "stdio", "allowed_origins": [origin]}
+
+
+def verify_installation(target, registration, installed, allow_missing=False):
+    if installed.get("manifest") != str(registration):
+        raise Invalid("uninstall-the-existing-companion-first")
+    origin = installed.get("origin", "")
+    if not isinstance(origin, str) or not re.fullmatch(r"chrome-extension://[a-p]{32}/", origin):
+        raise Invalid("invalid-native-origin")
+    digest_expected = installed.get("sha256")
+    if not isinstance(digest_expected, str) or not re.fullmatch(r"[0-9a-f]{64}", digest_expected):
+        raise Invalid("invalid-installed-companion-digest")
+    if not allow_missing or os.path.lexists(target):
+        if not owned(target, stat.S_ISREG, 0o700):
+            raise Invalid("existing-installation-not-owned")
+        with target.open("rb") as current:
+            digest = hashlib.sha256(current.read(256 * 1024)).hexdigest()
+            if current.read(1) or digest != digest_expected:
+                raise Invalid("installed-companion-changed")
+    if not allow_missing or os.path.lexists(registration):
+        if state(registration) != manifest_for(target, origin):
+            raise Invalid("registration-changed")
+
+
+def registration_path(value):
+    path = Path(value)
+    if not path.is_absolute() or path.name != HOST + ".json" or path.parent.name != "NativeMessagingHosts":
+        raise Invalid("invalid-registration")
+    return path
+
+
+def transaction_path(settings):
+    return settings.with_suffix(".pending.json")
+
+
+def recover(settings, target, registration, transaction, code=None):
+    previous = transaction["old"]
+    desired = transaction["new"]
+    removing = transaction.get("removing", not desired)
+    candidates = [value for value in (previous, desired) if value]
+    if not candidates or any(registration_path(value["manifest"]) != registration for value in candidates):
+        raise Invalid("pending-operation-uses-a-different-chrome-directory")
+    if os.path.lexists(registration):
+        actual = state(registration)
+        if actual not in [manifest_for(target, value["origin"]) for value in candidates]:
+            if not os.path.lexists(target) and not os.path.lexists(settings) and (removing or not previous):
+                remove(transaction_path(settings))
+                if removing:
+                    return
+            raise Invalid("chrome-registration-already-claimed")
+    if os.path.lexists(settings) and state(settings) not in candidates:
+        raise Invalid("installation-settings-changed")
+    if os.path.lexists(target):
+        if not owned(target, stat.S_ISREG, 0o700):
+            raise Invalid("installed-companion-changed")
+        with target.open("rb") as current:
+            digest = hashlib.sha256(current.read(256 * 1024)).hexdigest()
+            if current.read(1) or digest not in [value["sha256"] for value in candidates]:
+                raise Invalid("installed-companion-changed")
+    if not removing:
+        if code is None or hashlib.sha256(code).hexdigest() != desired["sha256"]:
+            raise Invalid("retry-install-with-the-same-downloaded-companion")
+        atomic(registration, json_bytes(manifest_for(target, desired["origin"])), 0o600)
+        atomic(target, code, 0o700)
+        atomic(settings, json_bytes(desired), 0o600)
+        verify_installation(target, registration, state(settings))
+    else:
+        for path in (target, settings, registration):
+            clear_staging(path)
+        for path in (target, settings, registration):
+            if os.path.lexists(path):
+                remove(path)
+    remove(transaction_path(settings))
+
+
+def default_chrome_dir():
+    configured = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    base = configured if configured.is_absolute() else Path.home() / ".config"
+    return base / "google-chrome"
+
+
+def install(args):
+    extension = args.dev_extension_id
+    if not ID.fullmatch(extension):
+        raise Invalid("invalid-unpacked-extension-id")
+    chrome = (args.dev_chrome_dir or default_chrome_dir()).absolute()
+    bin_dir = (args.dev_bin_dir or Path.home() / ".local/bin").absolute()
+    target = bin_dir / "report-router"
+    registration = chrome / "NativeMessagingHosts" / (HOST + ".json")
+    settings = bin_dir / STATE.name
+    origin = f"chrome-extension://{extension}/"
+    if RUN_REVISION is not None:
+        raise Invalid("install-from-the-downloaded-companion")
+    source = SCRIPT.read_bytes()
+    revision = hashlib.sha256(source).hexdigest()
+    placeholder = b"\nRUN_REVISION = None\n"
+    if source.count(placeholder) != 1:
+        raise Invalid("invalid-companion-source")
+    code = source.replace(placeholder, f"\nRUN_REVISION = {revision!r}\n".encode())
+    safe_directory(registration.parent)
+    with installation_lock(bin_dir), installation_lock(registration.parent, registration=True):
+        pending = transaction_path(settings)
+        if os.path.lexists(pending):
+            transaction = state(pending)
+            installing = transaction["new"] and not transaction.get("removing")
+            if installing and transaction["new"]["origin"] != origin:
+                raise Invalid("retry-install-with-the-original-extension-id")
+            recover(settings, target, registration, transaction, code)
+            if installing:
+                return {"result": "installed"}
+        old = {}
+        if os.path.lexists(settings):
+            old = state(settings)
+            verify_installation(target, registration, old, allow_missing=True)
+        if not old and any(os.path.lexists(path) for path in (target, registration)):
+            raise Invalid("existing-file-not-owned-by-this-installation")
+        installed = {"origin": origin, "manifest": str(registration), "revision": revision,
+                     "sha256": hashlib.sha256(code).hexdigest()}
+        if old.get("origin") == origin and PROFILE.fullmatch(old.get("profile", "")):
+            installed["profile"] = old["profile"]
+        transaction = {"old": old, "new": installed}
+        atomic(pending, json_bytes(transaction), 0o600)
+        recover(settings, target, registration, transaction, code)
+    return {"result": "installed"}
+
+
+def uninstall(args):
+    default = SCRIPT.parent if os.path.lexists(STATE) or os.path.lexists(transaction_path(STATE)) else Path.home() / ".local/bin"
+    bin_dir = (args.dev_bin_dir or default).absolute()
+    settings = bin_dir / STATE.name
+    target = bin_dir / "report-router"
+    pending = transaction_path(settings)
+    with installation_lock(bin_dir):
+        for path in (pending, settings, target):
+            clear_staging(path)
+        interrupted = os.path.lexists(pending)
+        if not interrupted and not os.path.lexists(settings) and not os.path.lexists(target):
+            return {"result": "uninstalled"}
+        transaction = state(pending) if interrupted else {"old": state(settings), "new": {}}
+        registration = registration_path((transaction["old"] or transaction["new"])["manifest"])
+        with installation_lock(registration.parent, registration=True):
+            if not interrupted:
+                verify_installation(target, registration, transaction["old"], allow_missing=True)
+            transaction["removing"] = True
+            atomic(pending, json_bytes(transaction), 0o600)
+            recover(settings, target, registration, transaction)
+    return {"result": "uninstalled"}
+
+
+def runtime_dir(create=False):
+    root = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{UID}")
+    if not root.is_absolute() or not owned(root, stat.S_ISDIR, 0o700):
+        raise Invalid("private-runtime-directory-required")
+    safe_directory(root)
+    directory = root / "mllabs-router"
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    if not owned(directory, stat.S_ISDIR, 0o700):
+        raise Invalid("private-runtime-directory-required")
+    return directory
+
+
+def socket_path(directory, profile):
+    if not isinstance(profile, str) or not PROFILE.fullmatch(profile):
+        raise Invalid("invalid-profile-code")
+    path = directory / (profile + ".sock")
+    if len(os.fsencode(path)) >= 108:
+        raise Invalid("runtime-path-too-long")
+    return path
+
+
+def canonical_file(path):
+    value = str(path)
+    if not path.is_absolute() or re.search(r"[\x00-\x1f\x7f\\]", value):
+        raise Invalid("absolute-file-path-required")
+    try:
+        resolved = path.resolve(strict=True)
+    except RuntimeError as error:
+        raise Invalid("cannot-resolve-local-file") from error
+    if not resolved.is_file() or re.search(r"[\x00-\x1f\x7f\\]", str(resolved)):
+        raise Invalid("regular-file-required")
+    str(resolved).encode("utf-8", errors="strict")
+    return resolved.as_uri()
+
+
+def validate_url(value, file):
+    if not isinstance(value, str) or len(value.encode("utf-8")) > TARGET_LIMIT or UNSAFE.search(value):
+        raise Invalid("invalid-target")
+    url = urlsplit(value)
+    if file is True:
+        if not value.startswith("file:///") or url.netloc or "?" in value or "#" in value:
+            raise Invalid("invalid-file-url")
+        decoded = unquote(url.path, errors="strict")
+        path = Path(decoded)
+        if (not path.is_absolute() or ".." in path.parts or
+                re.search(r"[\x00-\x1f\x7f\\]", decoded) or path.as_uri() != value):
+            raise Invalid("noncanonical-file-url")
+    elif file is False:
+        if url.scheme not in ("https", "http") or not url.hostname or "@" in url.netloc:
+            raise Invalid("http-or-https-url-required")
+        if url.port is not None and not 0 <= url.port <= 65535:
+            raise Invalid("invalid-port")
+    else:
+        raise Invalid("invalid-file-mode")
+    return value
+
+
+def target_from_args(args):
+    if args.file_stdin or args.url_stdin:
+        data = sys.stdin.buffer.read(TARGET_LIMIT + 2).removesuffix(b"\n")
+        if len(data) > TARGET_LIMIT or b"\n" in data or b"\r" in data:
+            raise Invalid("invalid-size")
+        value = data.decode("utf-8", errors="strict")
+    else:
+        value = args.file if args.file is not None else args.url
+    file = args.file is not None or args.file_stdin
+    url = canonical_file(Path(value)) if file else value
+    return validate_url(url, file), file
+
+
+def ask(profile, message):
+    opening = message["type"] == "open"
+    stop = time.monotonic() + 8
+    if opening:
+        message["expires_at"] = int(time.time() * 1000) + 7800
+        message["deadline_ms"] = int(time.monotonic() * 1000) + 7800
+    data = json_bytes({**message, "version": VERSION, "profile": profile})
+    if len(data) > LIMIT:
+        return reject("invalid-size")
+    try:
+        path = socket_path(runtime_dir(), profile)
+        if not owned(path, stat.S_ISSOCK, 0o600):
+            return reject("offline-open-the-extension-popup")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(8)
+            try:
+                client.connect(str(path))
+            except BlockingIOError:
+                return reject("companion-busy-retry")
+            try:
+                client.sendall(data + b"\n")
+                reply = read_line(client, stop)
+            except (OSError, ValueError):
+                return unknown() if opening else reject("pairing-unconfirmed")
+    except FileNotFoundError:
+        return reject("offline-open-the-extension-popup")
+    except OSError:
+        return reject("offline-open-the-extension-popup")
+    if opening and reply.get("result") not in ("opened", "rejected", "unknown"):
+        return unknown()
+    if not opening and reply.get("result") not in ("connected", "rejected"):
+        return reject("pairing-unconfirmed")
+    return reply
+
+
+class Relay:
+    def __init__(self, output):
+        self.lock = threading.Lock()
+        self.output = output
+        self.request_id = 0
+        self.waiting = None
+        self.reply = None
+
+    def open(self, profile, origin, tag, url, file, deadline_ms, expires_at):
+        # Serialize authorization and the native write with explicit re-pairing.
+        with installation_lock(SCRIPT.parent), self.lock:
+            if self.output is None:
+                return reject("offline-open-the-extension-popup")
+            installed = state()
+            if (not current_host(installed, origin) or installed.get("profile") != profile
+                    or os.path.lexists(transaction_path(STATE))):
+                return reject("profile-or-installation-changed")
+            remaining = deadline_ms - int(time.monotonic() * 1000)
+            wall_remaining = expires_at - int(time.time() * 1000)
+            if not 0 < remaining <= 8000 or not 0 < wall_remaining <= 8000:
+                return reject("request-expired-before-dispatch")
+            # The same-user caller checks file existence. Host validation stays lexical.
+            href = validate_url(url, file)
+            self.request_id += 1
+            self.waiting = threading.Event()
+            self.reply = None
+            event = self.waiting
+            message = {"type": "open", "version": VERSION, "id": self.request_id,
+                       "tag": tag, "url": href, "file": file, "budgetMs": remaining,
+                       "expiresAt": expires_at}
+            try:
+                send_frame(message, self.output, deadline_ms / 1000)
+            except (OSError, Invalid):
+                # EOF invalidates any partially delivered native message.
+                os.close(self.output)
+                self.output = None
+                self.waiting = None
+                return unknown()
+        event.wait(max(0, deadline_ms / 1000 - time.monotonic()))
+        with self.lock:
+            self.waiting = None
+            return self.reply or unknown()
+
+    def receive(self, message):
+        with self.lock:
+            if not self.waiting or type(message.get("version")) is not int or message["version"] != VERSION or type(message.get("id")) is not int or message["id"] != self.request_id:
+                return
+            result = message.get("result")
+            reason = message.get("reason")
+            if result == "opened":
+                self.reply = {"result": result}
+            elif result == "rejected" and reason in (
+                "invalid-request", "file-access-disabled", "untagged", "ambiguous-tag",
+                "destination-unavailable", "destination-changed", "request-expired-before-dispatch",
+            ):
+                self.reply = reject(reason)
+            else:
+                self.reply = unknown()
+            self.waiting.set()
+
+
+def current_host(installed, origin):
+    return (RUN_REVISION is not None and installed.get("revision") == RUN_REVISION
+            and installed.get("origin") == origin)
+
+
+def serve(server, profile, relay, origin):
+    while True:
+        try:
+            client, _ = server.accept()
+        except OSError:
+            return
+        with client:
+            client.settimeout(2)
+            try:
+                _, uid, _ = struct.unpack("=3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if uid != UID:
+                    continue
+                req = read_line(client, time.monotonic() + 2)
+                client.settimeout(2)
+                if type(req.get("version")) is not int or req["version"] != VERSION:
+                    reply = reject("version-mismatch-update-companion-and-extension")
+                elif relay.output is None:
+                    reply = reject("offline-open-the-extension-popup")
+                elif req.get("profile") != profile or not current_host(state(), origin):
+                    reply = reject("profile-or-installation-changed")
+                elif set(req) == {"type", "version", "profile"} and req["type"] == "status":
+                    reply = {"result": "connected"}
+                elif set(req) == {"type", "version", "profile", "tag", "url", "file", "deadline_ms", "expires_at"} and req["type"] == "open" and isinstance(req["tag"], str) and TAG.fullmatch(req["tag"]) and type(req["deadline_ms"]) is int and type(req["expires_at"]) is int:
+                    reply = relay.open(profile, origin, req["tag"], req["url"], req["file"],
+                                       req["deadline_ms"], req["expires_at"])
+                else:
+                    reply = reject("invalid-request")
+            except (OSError, ValueError, RecursionError):
+                reply = reject("invalid-request-or-companion-setup")
+            try:
+                client.sendall(json_bytes(reply) + b"\n")
+            except OSError:
+                pass
+
+
+def native(origin):
+    safe_directory(SCRIPT.parent)
+    if not current_host(state(), origin):
+        raise Invalid("unregistered-native-origin")
+    stream = sys.stdin.buffer
+    output = sys.stdout.fileno()
+    os.set_blocking(output, False)
+    hello = read_frame(stream)
+    if not hello or set(hello) != {"type", "version", "profile"} or hello["type"] != "hello":
+        raise Invalid("handshake-required")
+    if type(hello["version"]) is not int or hello["version"] != VERSION:
+        send_frame({"type": "error", "version": VERSION, "reason": "version-mismatch"}, output)
+        return
+    profile = hello["profile"]
+    path = socket_path(runtime_dir(create=True), profile)
+    lock_path = path.with_suffix(".lock")
+    lockfd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(lockfd, "rb"):
+        if not owned(lock_path, stat.S_ISREG, 0o600):
+            raise Invalid("private-lock-required")
+        try:
+            fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            send_frame({"type": "error", "version": VERSION, "reason": "profile-in-use"}, output)
+            return
+        if os.path.lexists(path):
+            if not owned(path, stat.S_ISSOCK, 0o600):
+                raise Invalid("private-socket-required")
+            path.unlink()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            old = os.umask(0o177)
+            try:
+                server.bind(str(path))
+            finally:
+                os.umask(old)
+            inode = path.lstat().st_ino
+            try:
+                server.listen(16)
+                send_frame({"type": "ready", "version": VERSION, "profile": profile}, output)
+                relay = Relay(output)
+                threading.Thread(target=serve, args=(server, profile, relay, origin), daemon=True).start()
+                while (message := read_frame(stream)) is not None:
+                    if message == {"type": "health", "version": VERSION}:
+                        if not current_host(state(), origin):
+                            return
+                        with relay.lock:
+                            if relay.output is None:
+                                return
+                            send_frame({"type": "alive", "version": VERSION}, relay.output)
+                        continue
+                    relay.receive(message)
+            finally:
+                if os.path.lexists(path) and path.lstat().st_ino == inode:
+                    path.unlink()
+
+
+class CommandParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(1, json.dumps(reject("invalid-command-usage")) + "\n")
+
+
+def main(argv):
+    if argv and argv[0].startswith("chrome-extension://"):
+        try:
+            native(argv[0])
+        except (OSError, ValueError, RecursionError):
+            return 1
+        return 0
+
+    parser = CommandParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    setup = sub.add_parser("install")
+    setup.add_argument("--dev-extension-id", required=True)
+    setup.add_argument("--dev-chrome-dir", type=Path)
+    setup.add_argument("--dev-bin-dir", type=Path)
+    remove_setup = sub.add_parser("uninstall")
+    remove_setup.add_argument("--dev-bin-dir", type=Path)
+    pair = sub.add_parser("pair")
+    pair.add_argument("profile")
+    sub.add_parser("unpair")
+    link = sub.add_parser("open")
+    link.add_argument("tag")
+    targets = link.add_mutually_exclusive_group(required=True)
+    targets.add_argument("url", nargs="?")
+    targets.add_argument("--file")
+    targets.add_argument("--url-stdin", action="store_true")
+    targets.add_argument("--file-stdin", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "install":
+            result = install(args)
+        elif args.command == "uninstall":
+            result = uninstall(args)
+        elif args.command == "unpair":
+            with installation_lock(SCRIPT.parent):
+                clear_staging(STATE)
+                installed = state()
+                if os.path.lexists(transaction_path(STATE)):
+                    raise Invalid("finish-or-remove-the-pending-install-first")
+                if "profile" in installed:
+                    del installed["profile"]
+                    atomic(STATE, json_bytes(installed), 0o600)
+            result = {"result": "unpaired"}
+        elif args.command == "pair":
+            safe_directory(SCRIPT.parent)
+            installed = state()
+            result = ask(args.profile, {"type": "status"})
+            if result["result"] == "connected":
+                with installation_lock(SCRIPT.parent):
+                    if state() != installed or os.path.lexists(transaction_path(STATE)):
+                        raise Invalid("installation-changed-pair-again")
+                    paired = {**installed, "profile": args.profile}
+                    atomic(STATE, json_bytes(paired), 0o600)
+                    if state() != paired:
+                        raise Invalid("could-not-confirm-profile-pairing")
+                result = {"result": "paired"}
+        else:
+            if not TAG.fullmatch(args.tag):
+                raise Invalid("invalid-tag")
+            url, file = target_from_args(args)
+            safe_directory(SCRIPT.parent)
+            profile = state().get("profile")
+            if not profile:
+                raise Invalid("pair-with-a-profile-first")
+            result = ask(profile, {"type": "open", "tag": args.tag, "url": url, "file": file})
+    except FileNotFoundError:
+        result = reject("companion-or-file-not-found")
+    except Invalid as error:
+        result = reject(str(error))
+    except (OSError, ValueError, RecursionError):
+        result = reject("could-not-complete-request")
+    print(json.dumps(result))
+    return {"rejected": 1, "unknown": 2}.get(result["result"], 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

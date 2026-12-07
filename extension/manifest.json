@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "ML LABS: Report Router",
+  "version": "1.0.0",
+  "minimum_chrome_version": "118",
+  "description": "Open reports in your tagged Chrome window from a local terminal or agent.",
+  "incognito": "not_allowed",
+  "permissions": ["nativeMessaging", "storage", "tabs"],
+  "optional_host_permissions": ["file:///*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "ML LABS: Report Router", "default_popup": "popup.html" },
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" }
+}

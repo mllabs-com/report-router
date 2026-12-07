@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8">
+  <title>ML LABS: Report Router</title>
+  <link rel="stylesheet" href="style.css">
+  <main>
+    <h1>ML LABS: Report Router</h1>
+    <form id="tag-form">
+      <label for="tag">Project tag</label>
+      <input id="tag" name="tag" type="text" maxlength="32"
+        autocomplete="off" spellcheck="false" required aria-describedby="tag-help">
+      <p class="muted" id="tag-help">Use lowercase letters, digits, or hyphens.</p>
+      <div class="actions">
+        <button class="primary" type="submit">Set tag</button>
+        <button id="remove" type="button" hidden>Remove tag</button>
+      </div>
+    </form>
+    <p id="status" role="status"></p>
+    <details>
+      <summary>Connect a local agent</summary>
+      <p id="connection" role="status"></p>
+      <div id="pairing" hidden>
+        <label for="profile">Profile pairing code</label>
+        <input id="profile" type="text" readonly>
+        <p class="muted">Run <code>~/.local/bin/report-router pair CODE</code> in your terminal.</p>
+      </div>
+      <button id="reset-profile" type="button">Reset pairing code</button>
+      <p id="file-help" class="muted">To route local files, enable Allow access to file URLs in this extension’s Details.</p>
+    </details>
+  </main>
+  <script src="core.js"></script>
+  <script src="popup.js"></script>
+</html>
